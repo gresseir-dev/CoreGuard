@@ -87,7 +87,7 @@ var embeddedDashboard []byte
 //go:embed app.ico
 var embeddedIcon []byte
 
-const AgentVersion = "2.5.8"
+const AgentVersion = "2.5.9"
 
 const (
     SingleInstanceMutexName = "Local\\CoreGuard_SingleInstance_Mutex"
@@ -197,6 +197,10 @@ type DriveHistoryMetric struct {
     PendingSectors     uint64   `json:"pending_sectors"`
     UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
     UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
+    ReadLatencyMs           float64  `json:"read_latency_ms"`
+    WriteLatencyMs          float64  `json:"write_latency_ms"`
+    DiskQueueLen            float64  `json:"disk_queue_len"`
+    HighLatencyStreak       int      `json:"high_latency_streak"`
     CriticalFlags      string   `json:"critical_flags"`
     Alerts             []string `json:"alerts"`
 }
@@ -240,6 +244,8 @@ type Config struct {
     PopupAlertEnabled   *bool        `json:"popup_alert_enabled"`
     PopupRepeatMin        int          `json:"popup_repeat_min"`
     PowerLossThreshold24h int          `json:"power_loss_threshold_24h"`
+    SsdWriteLatencyMs     int          `json:"ssd_write_latency_ms"`
+    HddWriteLatencyMs     int          `json:"hdd_write_latency_ms"`
 }
 
 type DriveInfo struct {
@@ -256,6 +262,10 @@ type DriveInfo struct {
     PendingSectors     uint64   `json:"pending_sectors"`
     UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
     UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
+    ReadLatencyMs           float64  `json:"read_latency_ms"`
+    WriteLatencyMs          float64  `json:"write_latency_ms"`
+    DiskQueueLen            float64  `json:"disk_queue_len"`
+    HighLatencyStreak       int      `json:"high_latency_streak"`
     CrcErrors          uint64   `json:"crc_errors"`
     CriticalFlags      string   `json:"critical_flags"`
     Alerts             []string `json:"alerts"`
@@ -419,6 +429,12 @@ func loadConfig() {
     }
     if globalConfig.Language != "ENG" {
         globalConfig.Language = "RU"
+    }
+    if globalConfig.SsdWriteLatencyMs < 10 || globalConfig.SsdWriteLatencyMs > 2000 {
+        globalConfig.SsdWriteLatencyMs = 60
+    }
+    if globalConfig.HddWriteLatencyMs < 20 || globalConfig.HddWriteLatencyMs > 5000 {
+        globalConfig.HddWriteLatencyMs = 120
     }
     if globalConfig.PowerLossThreshold24h <= 0 || globalConfig.PowerLossThreshold24h > 50 {
         globalConfig.PowerLossThreshold24h = 3
@@ -638,6 +654,7 @@ Get-PhysicalDisk | ForEach-Object {
         _ = json.Unmarshal(trimmed, &psList)
     }
 
+    perfMap := QueryPhysicalDiskPerformance()
     var results []DriveInfo
     for _, pd := range psList {
         bus := pd.BusType
@@ -704,7 +721,35 @@ Get-PhysicalDisk | ForEach-Object {
             alerts = append(alerts, fmt.Sprintf("Pending bad sectors: %d", pendingSec))
         }
 
+        perf := perfMap[pd.DeviceId]
+        isSolidState := strings.EqualFold(bus, "NVMe") || strings.EqualFold(pd.MediaType, "SSD") ||
+            strings.Contains(strings.ToUpper(pd.FriendlyName), "SSD") || strings.Contains(strings.ToUpper(pd.FriendlyName), "NVME")
+
+        latThresh := float64(globalConfig.HddWriteLatencyMs)
+        if latThresh <= 0 {
+            latThresh = 120
+        }
+        if isSolidState {
+            latThresh = float64(globalConfig.SsdWriteLatencyMs)
+            if latThresh <= 0 {
+                latThresh = 60
+            }
+        }
+
+        exceeded := perf.WriteLatencyMs > latThresh && perf.QueueLength >= 1.5
+        streak := UpdateDriveLatencyStreak(pd.DeviceId, strings.TrimSpace(pd.FriendlyName), exceeded)
+        if streak >= 3 {
+            if hState == "OK" {
+                hState = "WARNING"
+            }
+            alerts = append(alerts, fmt.Sprintf("Высокая задержка записи: %.1f мс (порог %.0f мс, очередь %.1f)", perf.WriteLatencyMs, latThresh, perf.QueueLength))
+        }
+
         results = append(results, DriveInfo{
+            ReadLatencyMs:     perf.ReadLatencyMs,
+            WriteLatencyMs:    perf.WriteLatencyMs,
+            DiskQueueLen:      perf.QueueLength,
+            HighLatencyStreak: streak,
             Index:              pd.DeviceId,
             Model:              strings.TrimSpace(pd.FriendlyName),
             Interface:          bus,
@@ -1144,6 +1189,12 @@ func buildAppRouter() *http.ServeMux {
                 if body.PopupAlertEnabled != nil {
                     val := *body.PopupAlertEnabled
                     globalConfig.PopupAlertEnabled = &val
+                }
+                if body.SsdWriteLatencyMs >= 10 && body.SsdWriteLatencyMs <= 2000 {
+                    globalConfig.SsdWriteLatencyMs = body.SsdWriteLatencyMs
+                }
+                if body.HddWriteLatencyMs >= 20 && body.HddWriteLatencyMs <= 5000 {
+                    globalConfig.HddWriteLatencyMs = body.HddWriteLatencyMs
                 }
                 if body.PopupRepeatMin >= 1 && body.PopupRepeatMin <= 1440 {
                     globalConfig.PopupRepeatMin = body.PopupRepeatMin
