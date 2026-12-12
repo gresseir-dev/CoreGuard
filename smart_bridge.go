@@ -20,6 +20,8 @@ type PhysicalProbeResult struct {
     PendingSectors     uint64
     ReallocatedSectors uint64
     UnsafeShutdowns    uint64
+	WarningTempTimeMin  uint32
+	CriticalTempTimeMin uint32
     IsNVMe             bool
 }
 
@@ -66,6 +68,8 @@ func ProbePhysicalStorage(deviceID int, friendlyName string) (*PhysicalProbeResu
         WearPercent:    wear,
         AvailableSpare:  100,
         UnsafeShutdowns: matched.UnsafeShutdowns,
+		WarningTempTimeMin:  matched.WarningTempTimeMin,
+		CriticalTempTimeMin: matched.CriticalTempTimeMin,
         IsNVMe:         matched.Protocol == "NVMe",
     }
 

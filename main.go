@@ -87,7 +87,7 @@ var embeddedDashboard []byte
 //go:embed app.ico
 var embeddedIcon []byte
 
-const AgentVersion = "2.5.9"
+const AgentVersion = "2.6.0"
 
 const (
     SingleInstanceMutexName = "Local\\CoreGuard_SingleInstance_Mutex"
@@ -196,6 +196,8 @@ type DriveHistoryMetric struct {
     ReallocatedSectors uint64   `json:"reallocated_sectors"`
     PendingSectors     uint64   `json:"pending_sectors"`
     UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
+    WarningTempTimeMin      uint32   `json:"warning_temp_time_min"`
+    CriticalTempTimeMin     uint32   `json:"critical_temp_time_min"`
     UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
     ReadLatencyMs           float64  `json:"read_latency_ms"`
     WriteLatencyMs          float64  `json:"write_latency_ms"`
@@ -261,6 +263,8 @@ type DriveInfo struct {
     ReallocatedSectors uint64   `json:"reallocated_sectors"`
     PendingSectors     uint64   `json:"pending_sectors"`
     UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
+    WarningTempTimeMin      uint32   `json:"warning_temp_time_min"`
+    CriticalTempTimeMin     uint32   `json:"critical_temp_time_min"`
     UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
     ReadLatencyMs           float64  `json:"read_latency_ms"`
     WriteLatencyMs          float64  `json:"write_latency_ms"`
@@ -738,6 +742,13 @@ Get-PhysicalDisk | ForEach-Object {
 
         exceeded := perf.WriteLatencyMs > latThresh && perf.QueueLength >= 1.5
         streak := UpdateDriveLatencyStreak(pd.DeviceId, strings.TrimSpace(pd.FriendlyName), exceeded)
+        var warnTempMin, critTempMin uint32
+        warnTempMin = probeData.WarningTempTimeMin
+        critTempMin = probeData.CriticalTempTimeMin
+        if critTempMin > 0 {
+            if hState == "OK" { hState = "WARNING" }
+            alerts = append(alerts, fmt.Sprintf("\u0417\u0430\u0444\u0438\u043a\u0441\u0438\u0440\u043e\u0432\u0430\u043d \u043a\u0440\u0438\u0442\u0438\u0447\u0435\u0441\u043a\u0438\u0439 \u043f\u0435\u0440\u0435\u0433\u0440\u0435\u0432 \u043a\u043e\u043d\u0442\u0440\u043e\u043b\u043b\u0435\u0440\u0430 NVMe: %d \u043c\u0438\u043d", critTempMin))
+        }
         if streak >= 3 {
             if hState == "OK" {
                 hState = "WARNING"
@@ -761,7 +772,9 @@ Get-PhysicalDisk | ForEach-Object {
             MediaErrors:        mediaErrors,
             PendingSectors:     pendingSec,
             ReallocatedSectors: reallocSec,
-            UnsafeShutdowns:    unsafeShutdowns,
+            UnsafeShutdowns:     unsafeShutdowns,
+            WarningTempTimeMin:  warnTempMin,
+            CriticalTempTimeMin: critTempMin,
             CriticalFlags:      "0x00",
             Alerts:             alerts,
         })
