@@ -19,6 +19,7 @@ type PhysicalProbeResult struct {
     MediaErrors        uint64
     PendingSectors     uint64
     ReallocatedSectors uint64
+    UnsafeShutdowns    uint64
     IsNVMe             bool
 }
 
@@ -63,7 +64,8 @@ func ProbePhysicalStorage(deviceID int, friendlyName string) (*PhysicalProbeResu
         TemperatureC:   matched.TemperatureC,
         PowerOnHours:   matched.PowerOnHours,
         WearPercent:    wear,
-        AvailableSpare: 100,
+        AvailableSpare:  100,
+        UnsafeShutdowns: matched.UnsafeShutdowns,
         IsNVMe:         matched.Protocol == "NVMe",
     }
 

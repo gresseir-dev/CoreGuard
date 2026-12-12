@@ -56,7 +56,10 @@ type NodeStatus struct {
     FreeGB         float64    `json:"free_gb"`
     FreePct        float64    `json:"free_pct"`
     DrivesTotal    int        `json:"drives_total"`
-    DrivesCrit     int        `json:"drives_crit"`
+    DrivesCrit      int        `json:"drives_crit"`
+	UnsafeShutdowns    uint64     `json:"unsafe_shutdowns"`
+	PowerIncidents24h  int        `json:"power_incidents_24h"`
+	SuddenReboots24h   int        `json:"sudden_reboots_24h"`
 	DriveAlerts    []string   `json:"drive_alerts,omitempty"`
     HasUnreadAlert bool       `json:"has_unread_alert"`
     AgentVersion   string     `json:"agent_version,omitempty"`
@@ -508,6 +511,10 @@ func (h *HubManager) PollNode(node NodeConfig) *NodeStatus {
                 SpaceState  string  `json:"space_state"`
                 Overall     string  `json:"overall_state"`
             } `json:"system"`
+            PowerStats struct {
+                SuddenReboots24h   int `json:"sudden_reboots_24h"`
+                DiskUnsafeDelta24h int `json:"disk_unsafe_delta_24h"`
+            } `json:"power_stats"`
             Drives []struct {
                 Index              int      `json:"index"`
                 Model              string   `json:"model"`
@@ -516,6 +523,8 @@ func (h *HubManager) PollNode(node NodeConfig) *NodeStatus {
                 PendingSectors     uint64   `json:"pending_sectors"`
                 ReallocatedSectors uint64   `json:"reallocated_sectors"`
                 MediaErrors        uint64   `json:"media_errors"`
+                UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
+                UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
                 Alerts             []string `json:"alerts"`
             } `json:"drives"`
         } `json:"report"`
@@ -553,7 +562,9 @@ func (h *HubManager) PollNode(node NodeConfig) *NodeStatus {
     critCount := 0
     hasWarn := false
     var driveAlerts []string
+    var totalUnsafe uint64
     for _, d := range rep.Drives {
+        totalUnsafe += d.UnsafeShutdowns
         if d.HealthState == "IGNORED" {
             continue
         }
@@ -572,14 +583,22 @@ func (h *HubManager) PollNode(node NodeConfig) *NodeStatus {
         }
     }
     st.DrivesCrit = critCount
+    st.UnsafeShutdowns = totalUnsafe
+    st.SuddenReboots24h = rep.PowerStats.SuddenReboots24h
+    maxPower24h := rep.PowerStats.SuddenReboots24h
+    if rep.PowerStats.DiskUnsafeDelta24h > maxPower24h { maxPower24h = rep.PowerStats.DiskUnsafeDelta24h }
+    st.PowerIncidents24h = maxPower24h
+    if maxPower24h >= 3 {
+        st.DriveAlerts = append(st.DriveAlerts, fmt.Sprintf("Частые сбои питания / внезапные перезагрузки: %d за 24ч", maxPower24h))
+    }
     st.DriveAlerts = driveAlerts
 
     isAgentCrit := rep.System.CpuState == "CRITICAL" || rep.System.MbState == "CRITICAL" || rep.System.SpaceState == "CRITICAL" || rep.System.Overall == "CRITICAL"
     isAgentWarn := rep.System.CpuState == "WARNING" || rep.System.MbState == "WARNING" || rep.System.SpaceState == "WARNING" || rep.System.Overall == "WARNING"
 
-    if critCount > 0 || isAgentCrit || st.CpuTemp >= 80 {
+    if critCount > 0 || isAgentCrit || st.CpuTemp >= 80 || st.PowerIncidents24h >= 3 {
         st.Overall = "CRITICAL"
-    } else if hasWarn || isAgentWarn || st.CpuTemp >= 70 {
+    } else if hasWarn || isAgentWarn || st.CpuTemp >= 70 || st.PowerIncidents24h >= 2 {
         st.Overall = "WARNING"
     } else {
         st.Overall = "HEALTHY"

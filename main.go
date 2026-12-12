@@ -87,7 +87,7 @@ var embeddedDashboard []byte
 //go:embed app.ico
 var embeddedIcon []byte
 
-const AgentVersion = "2.5.7"
+const AgentVersion = "2.5.8"
 
 const (
     SingleInstanceMutexName = "Local\\CoreGuard_SingleInstance_Mutex"
@@ -195,6 +195,8 @@ type DriveHistoryMetric struct {
     MediaErrors        uint64   `json:"media_errors"`
     ReallocatedSectors uint64   `json:"reallocated_sectors"`
     PendingSectors     uint64   `json:"pending_sectors"`
+    UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
+    UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
     CriticalFlags      string   `json:"critical_flags"`
     Alerts             []string `json:"alerts"`
 }
@@ -236,7 +238,8 @@ type Config struct {
     SpaceThresholdPct   int          `json:"space_threshold_pct"`
     Language            string       `json:"language"`
     PopupAlertEnabled   *bool        `json:"popup_alert_enabled"`
-    PopupRepeatMin      int          `json:"popup_repeat_min"`
+    PopupRepeatMin        int          `json:"popup_repeat_min"`
+    PowerLossThreshold24h int          `json:"power_loss_threshold_24h"`
 }
 
 type DriveInfo struct {
@@ -251,6 +254,8 @@ type DriveInfo struct {
     MediaErrors        uint64   `json:"media_errors"`
     ReallocatedSectors uint64   `json:"reallocated_sectors"`
     PendingSectors     uint64   `json:"pending_sectors"`
+    UnsafeShutdowns         uint64   `json:"unsafe_shutdowns"`
+    UnsafeShutdownsDelta24h int      `json:"unsafe_shutdowns_delta_24h"`
     CrcErrors          uint64   `json:"crc_errors"`
     CriticalFlags      string   `json:"critical_flags"`
     Alerts             []string `json:"alerts"`
@@ -273,7 +278,8 @@ type TelemetryReport struct {
     Hostname  string       `json:"hostname"`
     Timestamp string       `json:"timestamp"`
     Mode      string       `json:"mode"`
-    System    SystemHealth `json:"system"`
+    System     SystemHealth        `json:"system"`
+    PowerStats PowerStabilityStats `json:"power_stats"`
     Drives    []DriveInfo  `json:"drives"`
 }
 
@@ -413,6 +419,9 @@ func loadConfig() {
     }
     if globalConfig.Language != "ENG" {
         globalConfig.Language = "RU"
+    }
+    if globalConfig.PowerLossThreshold24h <= 0 || globalConfig.PowerLossThreshold24h > 50 {
+        globalConfig.PowerLossThreshold24h = 3
     }
     if globalConfig.RemotePort <= 0 || globalConfig.RemotePort > 65535 {
         globalConfig.RemotePort = 48123
@@ -644,6 +653,7 @@ Get-PhysicalDisk | ForEach-Object {
         mediaErrors := uint64(0)
         pendingSec := uint64(0)
         reallocSec := uint64(0)
+        unsafeShutdowns := uint64(0)
 
         // Прямой опрос через smartprobe
         probeData, err := ProbePhysicalStorage(pd.DeviceId, pd.FriendlyName)
@@ -663,6 +673,7 @@ Get-PhysicalDisk | ForEach-Object {
             mediaErrors = probeData.MediaErrors
             pendingSec = probeData.PendingSectors
             reallocSec = probeData.ReallocatedSectors
+            unsafeShutdowns = probeData.UnsafeShutdowns
             if probeData.IsNVMe {
                 bus = "NVMe"
             }
@@ -705,6 +716,7 @@ Get-PhysicalDisk | ForEach-Object {
             MediaErrors:        mediaErrors,
             PendingSectors:     pendingSec,
             ReallocatedSectors: reallocSec,
+            UnsafeShutdowns:    unsafeShutdowns,
             CriticalFlags:      "0x00",
             Alerts:             alerts,
         })
@@ -730,20 +742,34 @@ func runCheckCycle() {
     drives := queryAllDisksReliability()
     sysHealth := checkSystemDrive()
 
+        powerStats := QueryWindowsPowerStability24h()
+    maxDiskDelta24h, perDriveDelta := CalculateDiskUnsafeDelta24h(drives, history, globalConfig.IgnoredDrives)
+    powerStats.DiskUnsafeDelta24h = maxDiskDelta24h
+
+    powerThresh := globalConfig.PowerLossThreshold24h
+    if powerThresh <= 0 {
+        powerThresh = 3
+    }
+
     report := TelemetryReport{
         Hostname:  hostname,
         Timestamp: time.Now().Format("2006-01-02 15:04:05"),
         Mode:      globalConfig.Mode,
-        System:    sysHealth,
+        System:     sysHealth,
+        PowerStats: powerStats,
         Drives:    drives,
     }
     globalReport = report
 
     hasCritical := sysHealth.HealthState == "CRITICAL"
+    if powerStats.SuddenReboots24h >= powerThresh || maxDiskDelta24h >= powerThresh {
+        hasCritical = true
+    }
     var driveMetrics []DriveHistoryMetric
 
         for i := range report.Drives {
         d := &report.Drives[i]
+        if delta, ok := perDriveDelta[d.Index]; ok { d.UnsafeShutdownsDelta24h = delta }
         userCrit := 50
         if val, ok := globalConfig.Thresholds[d.Index]; ok && val > 0 {
             userCrit = val
@@ -753,6 +779,13 @@ func runCheckCycle() {
             d.HealthState = "IGNORED"
             d.Alerts = nil
             continue
+        }
+
+        if d.UnsafeShutdownsDelta24h >= powerThresh {
+            d.HealthState = "CRITICAL"
+            d.Alerts = append(d.Alerts, fmt.Sprintf("Частые сбои питания накопителя: +%d за 24ч (порог %d/день)", d.UnsafeShutdownsDelta24h, powerThresh))
+        } else if d.UnsafeShutdownsDelta24h >= 2 && d.HealthState == "OK" {
+            d.HealthState = "WARNING"
         }
 
         if d.ReallocatedSectors > 5 || d.PendingSectors > 0 || d.MediaErrors > 0 || d.Temperature >= userCrit {
@@ -786,6 +819,7 @@ func runCheckCycle() {
             MediaErrors:        d.MediaErrors,
             ReallocatedSectors: d.ReallocatedSectors,
             PendingSectors:     d.PendingSectors,
+            UnsafeShutdowns:    d.UnsafeShutdowns,
             CriticalFlags:      d.CriticalFlags,
             Alerts:             d.Alerts,
         })
@@ -838,6 +872,13 @@ func runCheckCycle() {
             critReasons = append(critReasons, fmt.Sprintf("• Перегрев материнской платы: %d°C (порог %d°C)", sysHealth.MbTemp, globalConfig.MbThreshold))
         } else {
             critReasons = append(critReasons, fmt.Sprintf("• Motherboard Overheating: %d°C (threshold %d°C)", sysHealth.MbTemp, globalConfig.MbThreshold))
+        }
+    }
+    if powerStats.SuddenReboots24h >= powerThresh {
+        if isRu {
+            critReasons = append(critReasons, fmt.Sprintf("• Внезапные перезагрузки/сбои питания Windows: %d за 24ч (Kernel-Power 41 / 6008, порог %d)", powerStats.SuddenReboots24h, powerThresh))
+        } else {
+            critReasons = append(critReasons, fmt.Sprintf("• Unexpected Windows reboots/power loss: %d in 24h (Kernel-Power 41 / 6008, threshold %d)", powerStats.SuddenReboots24h, powerThresh))
         }
     }
     if sysHealth.SpaceState == "CRITICAL" {
@@ -1549,6 +1590,11 @@ var (
 func evaluateTrayUserAlerts(report TelemetryReport, cfg Config) {
     isRu := cfg.Language != "ENG"
     sysHealth := report.System
+    powerStats := report.PowerStats
+    powerThresh := cfg.PowerLossThreshold24h
+    if powerThresh <= 0 {
+        powerThresh = 3
+    }
     var critReasons []string
 
     if sysHealth.CpuState == "CRITICAL" {
@@ -1563,6 +1609,13 @@ func evaluateTrayUserAlerts(report TelemetryReport, cfg Config) {
             critReasons = append(critReasons, fmt.Sprintf("• Перегрев материнской платы: %d°C (порог %d°C)", sysHealth.MbTemp, cfg.MbThreshold))
         } else {
             critReasons = append(critReasons, fmt.Sprintf("• Motherboard Overheating: %d°C (threshold %d°C)", sysHealth.MbTemp, cfg.MbThreshold))
+        }
+    }
+    if powerStats.SuddenReboots24h >= powerThresh {
+        if isRu {
+            critReasons = append(critReasons, fmt.Sprintf("• Внезапные перезагрузки/сбои питания Windows: %d за 24ч (Kernel-Power 41 / 6008, порог %d)", powerStats.SuddenReboots24h, powerThresh))
+        } else {
+            critReasons = append(critReasons, fmt.Sprintf("• Unexpected Windows reboots/power loss: %d in 24h (Kernel-Power 41 / 6008, threshold %d)", powerStats.SuddenReboots24h, powerThresh))
         }
     }
     if sysHealth.SpaceState == "CRITICAL" {
@@ -1795,7 +1848,6 @@ func main() {
         procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
     }
 }
-
 
 
 

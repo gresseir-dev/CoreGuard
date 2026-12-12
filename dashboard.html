@@ -112,6 +112,7 @@
       <button id="lang-en" class="lang-btn" onclick="setLanguage('ENG')">ENG</button>
     </div>
 
+    <span id="power-reboots-pill" class="chip chip-warn" style="display:none; font-size:11px;" title="События Kernel-Power 41 / EventLog 6008 в журнале Windows за последние 24 часа">⚡ Ребуты ОС (24ч): 0</span>
     <span id="remote-indicator" class="chip chip-ok" style="display:none; font-size:11px;">LAN</span>
     <span id="org-header-pill" class="org-badge" style="display:none;">Объект: —</span>
     <span id="last-update" style="font-size: 12px; color: var(--text-muted);">...</span>
@@ -369,6 +370,7 @@ const i18n = {
     reallocSectors: "Переназначенные сектора:",
     powerOnHours: "Время наработки:",
     mediaErrors: "Ошибки CRC/памяти:",
+    unsafeShutdowns: "Небезопасные отключения:",
     hoursShort: "ч",
     daysShort: "дн",
     chartTempDynamic: "Динамика температуры:",
@@ -429,6 +431,7 @@ const i18n = {
     reallocSectors: "Reallocated Sectors:",
     powerOnHours: "Power-On Hours:",
     mediaErrors: "CRC/Media Errors:",
+    unsafeShutdowns: "Unsafe Shutdowns:",
     hoursShort: "hrs",
     daysShort: "days",
     chartTempDynamic: "Temperature History:",
@@ -825,6 +828,10 @@ async function refreshData() {
                 ${t.mediaErrors} 
                 <strong>${d.media_errors}</strong>
               </div>
+              <div>
+                ${t.unsafeShutdowns} 
+                <strong>${d.unsafe_shutdowns || 0}</strong>
+              </div>
             </div>
           </div>
         `;
@@ -1004,6 +1011,32 @@ setInterval(refreshData, 30000);
       const res = await fetch('/api/smart/native');
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const drives = await res.json();
+      let reportDrives = [];
+      try {
+        const repRes = await fetch('/api/data');
+        if (repRes.ok) {
+          const repJson = await repRes.json();
+          reportDrives = (repJson.report && repJson.report.drives) ? repJson.report.drives : [];
+          const pStats = (repJson.report && repJson.report.power_stats) ? repJson.report.power_stats : null;
+          const pPill = document.getElementById('power-reboots-pill');
+          if (pPill && pStats) {
+            const reb = pStats.sudden_reboots_24h || 0;
+            if (reb > 0) {
+              pPill.style.display = 'inline-block';
+              pPill.className = 'chip ' + (reb >= 3 ? 'chip-crit' : 'chip-warn');
+              pPill.innerText = `⚡ Внезапные ребуты ОС (24ч): ${reb}`;
+            } else {
+              pPill.style.display = 'none';
+            }
+          }
+        }
+      } catch (_) {}
+      drives.forEach((nd, i) => {
+        const pIdx = parseInt(String(nd.device || '').replace(/\D+/g, ''), 10);
+        const idx = Number.isFinite(pIdx) ? pIdx : i;
+        const matchedRep = reportDrives.find(rd => rd.index === idx);
+        nd.delta_24h = matchedRep ? (matchedRep.unsafe_shutdowns_delta_24h || 0) : 0;
+      });
 
       if (!drives || drives.length === 0) {
         bodyBox.innerHTML = '<div style="color:#f59e0b; font-size:13px;">Физические диски не обнаружены (запустите от имени Администратора).</div>';
@@ -1073,7 +1106,7 @@ setInterval(refreshData, 30000);
               </div>
             </div>
 
-            <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; background:#1e293b; padding:9px; border-radius:6px; font-size:12px; text-align:center;">
+            <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:6px; background:#1e293b; padding:9px; border-radius:6px; font-size:12px; text-align:center;">
               <div>
                 <div style="color:#94a3b8;">Температура</div>
                 <div style="font-size:14px; font-weight:700; color:${tempColor};">${d.temperature_c > 0 ? d.temperature_c + ' °C' : 'N/A'}</div>
@@ -1085,6 +1118,12 @@ setInterval(refreshData, 30000);
               <div>
                 <div style="color:#94a3b8;">Записано</div>
                 <div style="font-size:14px; font-weight:700; color:#f8fafc;">${d.data_written_gb > 0 ? d.data_written_gb.toFixed(0) + ' ГБ' : 'N/A'}</div>
+              </div>
+              <div title="${d.protocol === 'NVMe' ? 'NVMe Unsafe Shutdowns (всего / прирост за 24ч)' : 'SATA 0xC0 Power-Off Retract Count (всего / прирост за 24ч)'}">
+                <div style="color:#94a3b8;">${d.protocol === 'NVMe' ? 'Сбои (24ч / всего)' : 'Парковки 0xC0'}</div>
+                <div style="font-size:13.5px; font-weight:700; color:${(d.delta_24h || 0) >= 3 ? '#f87171' : ((d.delta_24h || 0) > 0 ? '#fbbf24' : '#f8fafc')};">
+                  +${d.delta_24h || 0} <span style="font-size:11px; color:#94a3b8; font-weight:500;">/ ${d.unsafe_shutdowns ?? 0}</span>
+                </div>
               </div>
             </div>
 

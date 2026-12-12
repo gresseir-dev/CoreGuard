@@ -719,7 +719,7 @@
               <div>ЦП: <strong>${st.cpu_temp}°C</strong></div>
               <div>Плата: <strong>${st.mb_temp}°C</strong></div>
               <div>Диск C:: <strong>${Number(st.free_gb || 0).toFixed(1)} GB</strong> (${Number(st.free_pct || 0).toFixed(0)}%)</div>
-              <div>Накопителей: <strong>${st.drives_total}</strong> ${st.drives_crit > 0 ? `<span style="color:var(--red); font-weight:bold;">(⚠ Сбой: ${st.drives_crit})</span>` : ''}</div>
+              <div>Накопителей: <strong>${st.drives_total}</strong> ${st.drives_crit > 0 ? `<span style="color:var(--red); font-weight:bold;">(⚠ Сбой: ${st.drives_crit})</span>` : ''}${(st.power_incidents_24h || 0) > 0 ? ` <span title="Сбои питания / внезапные перезагрузки за последние 24 часа" style="color:${st.power_incidents_24h >= 3 ? 'var(--red)' : 'var(--yellow)'}; font-weight:700; font-size:11px;">(⚡${st.power_incidents_24h}/24ч)</span>` : ''}</div>
             </div>` : `
             <div style="padding: 16px 0; color: var(--text-muted); font-size: 13px; text-align: center;">
               ${offlineMsg}
